@@ -53,8 +53,8 @@ public class WorkloadGroupTests extends AbstractSerializingTestCase<WorkloadGrou
             }
             throttling.put("node_limit", randomIntBetween(1, 100));
         }
-        // A queue rides the wire, diff and gateway round trips of every random group, paired with a throttle as a later
-        // version would configure it. A dedicated test below covers a queue without a throttle limit.
+        // Pair queue settings with a throttle so the random factory generates active queueing configurations. Dedicated
+        // tests below cover the also-valid queue-without-throttle case, where the queue is inert.
         Settings.Builder queue = Settings.builder();
         if (throttlingConfigured && randomBoolean()) {
             queue.put("size_per_bucket", randomIntBetween(1, WorkloadGroupQueueSettings.MAX_SIZE_PER_BUCKET));
@@ -1023,9 +1023,28 @@ public class WorkloadGroupTests extends AbstractSerializingTestCase<WorkloadGrou
         assertTrue(fragment.getSettings().isEmpty());
     }
 
+    public void testQueueWithoutThrottleLimitIsAccepted() {
+        // A queue with no throttle limit is INERT, not invalid: queueing engages only on a throttle denial. Accepting it
+        // keeps "disable the throttle" non-destructive and keeps this constructor from throwing on the read path.
+        WorkloadGroup group = new WorkloadGroup(
+            "test",
+            "test_id",
+            new MutableWorkloadGroupFragment(
+                ResiliencyMode.ENFORCED,
+                Map.of(ResourceType.MEMORY, 0.5),
+                Settings.EMPTY,
+                Settings.EMPTY,
+                Settings.builder().put("size_per_bucket", 100).build()
+            ),
+            System.currentTimeMillis()
+        );
+        assertTrue("throttling must stay empty", group.getMutableWorkloadGroupFragment().getThrottling().isEmpty());
+        assertEquals(100, WorkloadGroupQueueSettings.SIZE_PER_BUCKET.get(group.getMutableWorkloadGroupFragment().getQueue()).intValue());
+    }
+
     public void testUpdateCanClearThrottlingWhileKeepingTheQueue() {
-        // The queue merges independently of throttling: an update that clears throttling.* and does not mention the queue
-        // keeps it.
+        // Validation runs against the merged config, so an update that clears throttling.* must not be forced to clear
+        // queue.* too: re-enabling the throttle later should not require retyping the queue sizing.
         WorkloadGroup throttledWithQueue = new WorkloadGroup(
             "test",
             "test_id",
@@ -1071,6 +1090,12 @@ public class WorkloadGroupTests extends AbstractSerializingTestCase<WorkloadGrou
         clear.parseField(parserFor("{\"queue\":null}", "queue"), "queue");
         WorkloadGroup cleared = WorkloadGroup.updateExistingWorkloadGroup(resized, clear);
         assertTrue("queue: null clears the queue", cleared.getMutableWorkloadGroupFragment().getQueue().isEmpty());
+    }
+
+    public void testUpdateRejectsInvalidQueueValue() {
+        MutableWorkloadGroupFragment invalid = new MutableWorkloadGroupFragment();
+        invalid.parseField(parserFor("{\"queue\":{\"size_per_bucket\":-1}}", "queue"), "queue");
+        expectThrows(IllegalArgumentException.class, () -> WorkloadGroup.updateExistingWorkloadGroup(throttledGroup(), invalid));
     }
 
     public void testQueueWithoutThrottleLimitSurvivesWireRoundTrip() throws IOException {
@@ -1149,14 +1174,38 @@ public class WorkloadGroupTests extends AbstractSerializingTestCase<WorkloadGrou
         assertEquals(withQueue, asSeenByCurrentPeer);
     }
 
-    public void testGatewayReadKeepsEveryQueueKey() throws IOException {
-        // The gateway read carries the queue as is: a key this version does not know survives, so it is persisted again.
+    public void testQueueTimeoutIsRejectedAsUnknownSetting() {
+        // The queue has no timeout key (a client bounds its wait with cancel_after_time_interval; see WorkloadGroupQueueSettings),
+        // so the WorkloadGroup constructor rejects `timeout` as an unknown queue setting.
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new WorkloadGroup(
+                "test",
+                "test_id",
+                new MutableWorkloadGroupFragment(
+                    ResiliencyMode.ENFORCED,
+                    Map.of(ResourceType.MEMORY, 0.5),
+                    Settings.EMPTY,
+                    Settings.builder().put("by", "username").put("node_limit", 10).build(),
+                    Settings.builder().put("size_per_bucket", 10).put("timeout", "30s").build()
+                ),
+                System.currentTimeMillis()
+            )
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("Unknown queue setting"));
+    }
+
+    public void testGatewayReadAcceptsInvalidQueueConfigLeniently() throws IOException {
+        // As for throttling, the gateway read must not throw on a queue config this node considers invalid; the
+        // create/update path stays strict.
         String json = "{\"_id\":\"test_id\",\"name\":\"test\",\"resiliency_mode\":\"enforced\","
             + "\"resource_limits\":{\"cpu\":0.3},\"throttling\":{\"node_limit\":5},"
             + "\"queue\":{\"size_per_bucket\":5,\"timeout\":\"30s\"},\"updated_at\":1720047207}";
         WorkloadGroup lenient = WorkloadGroup.fromXContent(createParser(JsonXContent.jsonXContent, json));
         assertEquals("5", lenient.getMutableWorkloadGroupFragment().getQueue().get("size_per_bucket"));
         assertEquals("30s", lenient.getMutableWorkloadGroupFragment().getQueue().get("timeout"));
+        WorkloadGroup.Builder strict = WorkloadGroup.Builder.fromXContent(createParser(JsonXContent.jsonXContent, json));
+        expectThrows(IllegalArgumentException.class, strict::build);
     }
 
     public void testToXContentKeepsUnparseableThrottleLimitVerbatim() throws IOException {
@@ -1176,8 +1225,7 @@ public class WorkloadGroupTests extends AbstractSerializingTestCase<WorkloadGrou
     }
 
     public void testToXContentRoundTripsLenientlyAcceptedNonIntegerValues() throws IOException {
-        // A value this node can't parse is accepted on the gateway read (throttling with a warning, the queue unvalidated);
-        // writing the group back must not throw.
+        // A value this node can't parse is accepted with a warning on the gateway read; writing the group back must not throw.
         String json = "{\"_id\":\"test_id\",\"name\":\"test\",\"resiliency_mode\":\"enforced\","
             + "\"resource_limits\":{\"cpu\":0.3},\"throttling\":{\"node_limit\":\"5%\"},"
             + "\"queue\":{\"size_per_bucket\":\"5%\"},\"updated_at\":1720047207}";
@@ -1222,24 +1270,6 @@ public class WorkloadGroupTests extends AbstractSerializingTestCase<WorkloadGrou
         XContentBuilder builder = JsonXContent.contentBuilder();
         throttledGroup().toXContent(builder, ToXContent.EMPTY_PARAMS);
         assertFalse(builder.toString().contains("queue"));
-    }
-
-    // This version has no request queueing, so the model carries the queue without validating it, also on the strict
-    // create/update path: a create or update that sets it is rejected by the request instead.
-    public void testStrictBuildAndUpdateCarryTheQueueUnvalidated() throws IOException {
-        String json = "{\"_id\":\"test_id\",\"name\":\"test\",\"resiliency_mode\":\"enforced\","
-            + "\"resource_limits\":{\"memory\":0.5},"
-            + "\"queue\":{\"size_per_bucket\":-1,\"timeout\":\"30s\"},"
-            + "\"updated_at\":1720047207}";
-        WorkloadGroup strict = WorkloadGroup.Builder.fromXContent(createParser(JsonXContent.jsonXContent, json)).build();
-        assertEquals("-1", strict.getMutableWorkloadGroupFragment().getQueue().get("size_per_bucket"));
-        assertEquals("30s", strict.getMutableWorkloadGroupFragment().getQueue().get("timeout"));
-
-        MutableWorkloadGroupFragment update = new MutableWorkloadGroupFragment();
-        update.parseField(parserFor("{\"queue\":{\"size_per_bucket\":\"auto\"}}", "queue"), "queue");
-        WorkloadGroup updated = WorkloadGroup.updateExistingWorkloadGroup(strict, update);
-        assertEquals("auto", updated.getMutableWorkloadGroupFragment().getQueue().get("size_per_bucket"));
-        assertEquals("30s", updated.getMutableWorkloadGroupFragment().getQueue().get("timeout"));
     }
 
     public void testQueueNullFromXContentClearsQueue() throws IOException {

@@ -24,6 +24,7 @@ import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.wlm.MutableWorkloadGroupFragment;
 import org.opensearch.wlm.MutableWorkloadGroupFragment.ResiliencyMode;
 import org.opensearch.wlm.ResourceType;
+import org.opensearch.wlm.WorkloadGroupQueueSettings;
 import org.opensearch.wlm.WorkloadGroupThrottleSettings;
 import org.joda.time.Instant;
 
@@ -119,9 +120,27 @@ public class WorkloadGroup extends AbstractDiffable<WorkloadGroup> implements To
                     e.getMessage()
                 );
             }
+            try {
+                WorkloadGroupQueueSettings.validate(mutableWorkloadGroupFragment.getQueue());
+            } catch (IllegalArgumentException e) {
+                logger.warn(
+                    "Accepting workload group [{}] with a queue config this node considers invalid ({}); "
+                        + "throttled requests will not be queued for it here",
+                    name,
+                    e.getMessage()
+                );
+            }
         } else {
             WorkloadGroupThrottleSettings.validateMergedConfig(mutableWorkloadGroupFragment.getThrottling());
+            WorkloadGroupQueueSettings.validate(mutableWorkloadGroupFragment.getQueue());
         }
+        // A queue is deliberately NOT required to come with a throttle limit. Queueing engages only on a throttle denial,
+        // so a queue configured without one is simply inert: admission never reaches the queue, and the queue object is
+        // allocated lazily on first retained request. Rejecting the combination would make disabling a throttle
+        // destructive (validation runs against the MERGED config, so clearing throttling.* would force clearing queue.*
+        // in the same request), and since these checks also run on the cluster-state read path, it would turn a group
+        // persisted by a more permissive build into unreadable metadata. WorkloadGroupService releases any existing
+        // backlog untracked once the last throttle tier is removed.
 
         this.name = name;
         this._id = _id;

@@ -110,9 +110,8 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
         private long cancellations;
         private long throttled;
         private long wouldThrottle;
-        // Reserved for request queueing, which this version does not have: this node's own stats (see from) report 0, while
-        // stats decoded from a later node carry the values it sent. Already on the wire and in toXContent, so neither format
-        // changes when queueing ships.
+        // queueCompletions counts the WAITING intervals that have ended (admitted or cancelled) and queueWaitTimeMillis sums
+        // their parked time, so the mean wait of the requests that left the queue is queueWaitTimeMillis / queueCompletions.
         private long queueCurrent;
         private long queueRejections;
         private long queueCompletions;
@@ -225,12 +224,23 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
         }
 
         /**
-         * static factory method to convert {@link WorkloadGroupState} into {@link WorkloadGroupStatsHolder}. The queue stats,
-         * reserved for request queueing, stay 0.
+         * static factory method to convert {@link WorkloadGroupState} into {@link WorkloadGroupStatsHolder}, reporting no
+         * live queue depth ({@code queue.current} is 0). For callers without a queue service.
          * @param workloadGroupState which needs to be converted
          * @return WorkloadGroupStatsHolder object
          */
         public static WorkloadGroupStatsHolder from(WorkloadGroupState workloadGroupState) {
+            return from(workloadGroupState, 0L);
+        }
+
+        /**
+         * static factory method to convert {@link WorkloadGroupState} into {@link WorkloadGroupStatsHolder}, including the
+         * current WAITING depth, which lives in the queue service.
+         * @param workloadGroupState which needs to be converted
+         * @param queueCurrent current WAITING depth for this group (excludes provisional owner acquires)
+         * @return WorkloadGroupStatsHolder object
+         */
+        public static WorkloadGroupStatsHolder from(WorkloadGroupState workloadGroupState, long queueCurrent) {
             final WorkloadGroupStatsHolder statsHolder = new WorkloadGroupStatsHolder();
 
             Map<ResourceType, ResourceStats> resourceStatsMap = new HashMap<>();
@@ -245,6 +255,10 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
             statsHolder.cancellations = workloadGroupState.getTotalCancellations();
             statsHolder.throttled = workloadGroupState.getTotalThrottled();
             statsHolder.wouldThrottle = workloadGroupState.getTotalWouldThrottle();
+            statsHolder.queueCurrent = queueCurrent;
+            statsHolder.queueRejections = workloadGroupState.getQueueRejections();
+            statsHolder.queueCompletions = workloadGroupState.getQueueCompletions();
+            statsHolder.queueWaitTimeMillis = workloadGroupState.getQueueWaitTimeMillis();
             statsHolder.resourceStats = resourceStatsMap;
             return statsHolder;
         }
