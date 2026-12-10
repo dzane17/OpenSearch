@@ -41,9 +41,13 @@ public final class WorkloadGroupSearchAdmission implements SearchAdmission {
     private final List<WorkloadGroupAdmissionPolicy> policies;
 
     public WorkloadGroupSearchAdmission(WorkloadGroupService workloadGroupService, TaskManager taskManager) {
-        this(
-            List.of(new ResourceLimitAdmissionPolicy(workloadGroupService), new ThrottleAdmissionPolicy(workloadGroupService, taskManager))
-        );
+        this(defaultPolicies(workloadGroupService, taskManager));
+    }
+
+    // The throttle runs the resource-limit check again for a request that waited in the queue.
+    private static List<WorkloadGroupAdmissionPolicy> defaultPolicies(WorkloadGroupService workloadGroupService, TaskManager taskManager) {
+        final ResourceLimitAdmissionPolicy resourceLimits = new ResourceLimitAdmissionPolicy(workloadGroupService);
+        return List.of(resourceLimits, new ThrottleAdmissionPolicy(workloadGroupService, taskManager, resourceLimits));
     }
 
     WorkloadGroupSearchAdmission(List<WorkloadGroupAdmissionPolicy> policies) {

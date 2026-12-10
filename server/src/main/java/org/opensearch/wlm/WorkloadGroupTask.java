@@ -46,6 +46,7 @@ public class WorkloadGroupTask extends CancellableTask {
     private volatile String throttlePrincipal;
     private volatile boolean throttleCounted;
     private volatile boolean admissionRejected;
+    private volatile boolean waitedInQueue;
 
     // Cancellation callbacks for a request parked in the WLM request queue. A queued request holds no thread; when the
     // task is cancelled (a search's on client disconnect or by its cancel_after timer, a scroll page's only through the
@@ -160,6 +161,16 @@ public class WorkloadGroupTask extends CancellableTask {
     /** Whether search admission refused this task. */
     boolean isAdmissionRejected() {
         return admissionRejected;
+    }
+
+    /** Marks this task's request as having waited in the WLM request queue before it was admitted. */
+    void markWaitedInQueue() {
+        this.waitedInQueue = true;
+    }
+
+    /** Whether this task's request waited in the WLM request queue before it was admitted. */
+    boolean hasWaitedInQueue() {
+        return waitedInQueue;
     }
 
     public long getElapsedTime() {

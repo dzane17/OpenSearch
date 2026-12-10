@@ -1165,6 +1165,70 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         next.permit.get().close();
     }
 
+    // A search that waited in the queue is checked against its group's resource limits again before it runs, so it gets
+    // the rejection a search arriving now would get. Each rejection frees the slot for the next waiter, checked the same way.
+    public void testParkedSearchesAreRejectedWhenTheirGroupBreachesAResourceLimitBeforeTheyRun() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(
+            queueingGroup(
+                "wg-1",
+                Settings.builder().put("node_limit", 1).build(),
+                queueOf(5),
+                MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED
+            )
+        );
+        Admission holder = admitOrPark("wg-1");
+        GatedRequest first = executeThroughSearchGate(searchTaskFor("wg-1", SearchAction.NAME), new SearchRequest());
+        GatedRequest second = executeThroughSearchGate(searchTaskFor("wg-1", SearchAction.NAME), new SearchRequest());
+        assertEquals("both passed the arrival check and parked", 2, queueService.retainedDepth("wg-1"));
+
+        WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+        state.getResourceState().get(ResourceType.MEMORY).setLastRecordedUsage(0.99);
+        holder.permit.get().close();
+
+        for (GatedRequest parked : List.of(first, second)) {
+            assertNull("a parked search over the limit never runs", parked.running.get());
+            assertTrue(parked.failure.get() instanceof OpenSearchRejectedExecutionException);
+            assertTrue(parked.failure.get().getMessage(), parked.failure.get().getMessage().contains("is already contended"));
+        }
+        assertEquals(0, queueService.retainedDepth("wg-1"));
+        assertEquals("both left the queue", 2, state.getQueueCompletions());
+        assertEquals("both count as resource-limit rejections", 2, state.getTotalRejections());
+        Admission next = admitOrPark("wg-1");
+        assertNotNull("the rejected searches returned the slot", next.permit.get());
+        next.permit.get().close();
+    }
+
+    // The re-check after waiting applies only where the arrival check does, so a scroll page, which the resource-limit
+    // check skips, still runs.
+    public void testParkedScrollPageIsNotRecheckedAgainstResourceLimits() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(
+            queueingGroup(
+                "wg-1",
+                Settings.builder().put("node_limit", 1).build(),
+                queueOf(5),
+                MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED
+            )
+        );
+        Admission holder = admitOrPark("wg-1");
+        GatedRequest page = executeThroughSearchGate(searchTaskFor("wg-1", SearchScrollAction.NAME), new SearchScrollRequest("scroll-id"));
+        assertEquals("the page parked", 1, queueService.retainedDepth("wg-1"));
+        mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1")
+            .getResourceState()
+            .get(ResourceType.MEMORY)
+            .setLastRecordedUsage(0.99);
+        holder.permit.get().close();
+        assertNotNull("the page runs on the freed slot", page.running.get());
+        assertNull(page.failure.get());
+        page.running.get().onResponse("done");
+        assertEquals("done", page.response.get());
+    }
+
     public void testParkedScrollPageIsEvictedWhenItsTaskIsCancelled() {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");

@@ -571,6 +571,9 @@ public class WorkloadGroupQueueService {
             if (tracked) {
                 req.task().setThrottleCounted(true);
             }
+            if (recordWait) {
+                req.task().markWaitedInQueue();
+            }
             req.listener().onResponse(permit);
         });
     }

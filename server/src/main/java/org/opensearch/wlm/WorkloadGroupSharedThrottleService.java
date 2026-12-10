@@ -1424,6 +1424,9 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         }
         if (owner.getVersion().before(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION)) {
             // An owner before request queueing has no REGISTER_WAITER handler and never pushes grants, so do not send one.
+            // Accepted, so this node's waiting requests for the bucket then wait until they are cancelled or their client
+            // disconnects. That needs a pre-queueing node to join a cluster that already queues and take over the bucket.
+            // It is rare, so it gets no extra handling.
             logger.debug("Cannot register waiter for bucket [{}]: owner [{}] predates request queueing", bucketKey, owner.getId());
             return;
         }

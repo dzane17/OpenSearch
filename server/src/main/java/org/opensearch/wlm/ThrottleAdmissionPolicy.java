@@ -29,10 +29,20 @@ final class ThrottleAdmissionPolicy implements WorkloadGroupAdmissionPolicy {
 
     private final WorkloadGroupService workloadGroupService;
     private final TaskManager taskManager;
+    private final WorkloadGroupAdmissionPolicy resourceLimits;
 
-    ThrottleAdmissionPolicy(WorkloadGroupService workloadGroupService, TaskManager taskManager) {
+    /**
+     * @param resourceLimits the resource-limit policy that runs before this one, run again for a request that waited in
+     *                       the queue (see {@link #recheckResourceLimits})
+     */
+    ThrottleAdmissionPolicy(
+        WorkloadGroupService workloadGroupService,
+        TaskManager taskManager,
+        WorkloadGroupAdmissionPolicy resourceLimits
+    ) {
         this.workloadGroupService = workloadGroupService;
         this.taskManager = taskManager;
+        this.resourceLimits = resourceLimits;
     }
 
     @Override
@@ -48,16 +58,57 @@ final class ThrottleAdmissionPolicy implements WorkloadGroupAdmissionPolicy {
 
     @Override
     public void admit(WorkloadGroupTask task, ActionRequest request, ActionListener<Releasable> listener) {
-        // acquireThrottlePermit delivers null when it charged nothing; pass NOOP_PERMIT on instead.
-        final ActionListener<Releasable> permitListener = ActionListener.delegateFailure(
-            listener,
-            (l, permit) -> l.onResponse(permit == null ? NOOP_PERMIT : permit)
-        );
+        // acquireThrottlePermit delivers null when it charged nothing, so pass NOOP_PERMIT on instead.
+        final ActionListener<Releasable> permitListener = ActionListener.delegateFailure(listener, (l, permit) -> {
+            final Releasable admitted = permit == null ? NOOP_PERMIT : permit;
+            if (task.hasWaitedInQueue()) {
+                recheckResourceLimits(task, request, admitted, l);
+            } else {
+                l.onResponse(admitted);
+            }
+        });
         // A scroll page is never a nested search, so it never inherits a parent's charge.
         final BooleanSupplier parentAlreadyCounted = request instanceof SearchScrollRequest
             ? () -> false
             : () -> parentAlreadyCounted(task);
         workloadGroupService.acquireThrottlePermit(task, parentAlreadyCounted, permitListener);
+    }
+
+    /**
+     * A request that waited in the queue passed the resource-limit check when it arrived, possibly long before it runs.
+     * Checks it again, so it gets the rejection a request arriving now would get. A rejection closes its permit, which
+     * frees the slot for the next waiter, and that one is checked the same way. Accepted, so a resource-limit breach turns
+     * the whole backlog into rejections at once.
+     */
+    private void recheckResourceLimits(
+        WorkloadGroupTask task,
+        ActionRequest request,
+        Releasable permit,
+        ActionListener<Releasable> listener
+    ) {
+        boolean applies;
+        try {
+            applies = resourceLimits.isActive() && resourceLimits.appliesTo(task, request);
+        } catch (Exception e) {
+            // Fail open, like the first check.
+            applies = false;
+        }
+        if (applies == false) {
+            listener.onResponse(permit);
+            return;
+        }
+        resourceLimits.admit(task, request, new ActionListener<>() {
+            @Override
+            public void onResponse(Releasable ignored) {
+                listener.onResponse(permit);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                permit.close();
+                listener.onFailure(e);
+            }
+        });
     }
 
     /**
