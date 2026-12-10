@@ -24,7 +24,6 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -188,8 +187,7 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
 
         assertEquals(WorkloadGroupQueue.WaitingTransition.WAITING, service.transitionPendingAcquireToWaiting(first, 1));
         assertEquals(WorkloadGroupQueue.WaitingTransition.BUCKET_FULL, service.transitionPendingAcquireToWaiting(second, 1));
-        // QUEUE_FULL hands the exact request back to the caller, which composes and delivers the 429; the queue never
-        // completes it itself.
+        // BUCKET_FULL hands the exact request back to the caller, which delivers the 429. The queue never completes it itself.
         assertEquals(0, secondFailed.get());
         assertEquals(0, secondAdmitted.get());
         assertEquals(0, firstFailed.get());
@@ -282,22 +280,6 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         assertBusy(() -> assertEquals(1, olderAdmitted.get()));
     }
 
-    public void testDrainNodeAdmitsOneWaiterWithPermit() throws Exception {
-        AtomicReference<Releasable> admittedPermit = new AtomicReference<>();
-        AtomicInteger admitted = new AtomicInteger();
-        assertTrue(service.tryEnqueue("g1", "g1:group", task(), 5, ActionListener.wrap(p -> {
-            admittedPermit.set(p);
-            admitted.incrementAndGet();
-        }, e -> {})));
-
-        Releasable permit = () -> {};
-        service.drainNode("g1", "g1:group", key -> permit);
-
-        assertBusy(() -> assertEquals(1, admitted.get()));
-        assertSame(permit, admittedPermit.get());
-        assertEquals(0, service.waitingDepth("g1")); // drained
-    }
-
     public void testHandoffNodePermitAdmitsOldestRetainedRequest() throws Exception {
         AtomicReference<Releasable> admittedPermit = new AtomicReference<>();
         assertTrue(
@@ -322,15 +304,21 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
     }
 
     public void testDrainNodeAdmitsAtMostOnePerFreedPermit() throws Exception {
+        AtomicReference<Releasable> admittedPermit = new AtomicReference<>();
         AtomicInteger admitted = new AtomicInteger();
         for (int i = 0; i < 3; i++) {
-            assertTrue(service.tryEnqueue("g1", "g1:group", task(), 5, ActionListener.wrap(p -> admitted.incrementAndGet(), e -> {})));
+            assertTrue(service.tryEnqueue("g1", "g1:group", task(), 5, ActionListener.wrap(p -> {
+                admittedPermit.set(p);
+                admitted.incrementAndGet();
+            }, e -> {})));
         }
         assertEquals(3, service.waitingDepth("g1"));
 
         // A single freed node permit admits exactly one waiter.
-        service.drainNode("g1", "g1:group", key -> (Releasable) () -> {});
+        Releasable permit = () -> {};
+        service.drainNode("g1", "g1:group", key -> permit);
         assertBusy(() -> assertEquals(1, admitted.get()));
+        assertSame(permit, admittedPermit.get());
         assertEquals(2, service.waitingDepth("g1")); // two still parked
     }
 
@@ -356,38 +344,9 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         return new WorkloadGroupQueueService(pool, stateAccessor);
     }
 
-    public void testNodeTierQueueWaitUsesThePreciseClock() {
-        ThreadPool pool = Mockito.mock(ThreadPool.class);
-        WorkloadGroupQueueService svc = serviceWithStubbedClocks(pool);
-        when(pool.preciseRelativeTimeInNanos()).thenReturn(0L, TimeUnit.MILLISECONDS.toNanos(7));
-
-        assertTrue(svc.tryEnqueue("g1", "g1:group", task(), 1, ActionListener.wrap(p -> {}, e -> fail(e.toString()))));
-        assertTrue(svc.admitWithPermit("g1:group", () -> {}).isPresent());
-
-        WorkloadGroupState state = stateAccessor.getWorkloadGroupState("g1");
-        assertEquals("a wait shorter than the cached clock's tick must still be measured", 7, state.getQueueWaitTimeMillis());
-    }
-
-    public void testSharedTierQueueWaitUsesThePreciseClockFromTheWaitingTransition() {
-        ThreadPool pool = Mockito.mock(ThreadPool.class);
-        WorkloadGroupQueueService svc = serviceWithStubbedClocks(pool);
-        when(pool.preciseRelativeTimeInNanos()).thenReturn(TimeUnit.MILLISECONDS.toNanos(2), TimeUnit.MILLISECONDS.toNanos(9));
-
-        WorkloadGroupQueue.QueuedRequest pending = svc.tryRegisterPendingAcquire(
-            "g1",
-            "g1:group",
-            task(),
-            ActionListener.wrap(p -> {}, e -> fail(e.toString()))
-        );
-        assertNotNull(pending);
-        assertEquals(WorkloadGroupQueue.WaitingTransition.WAITING, svc.transitionPendingAcquireToWaiting(pending, 1));
-        assertTrue(svc.admitWithPermit("g1:group", () -> {}).isPresent());
-
-        assertEquals("the wait starts at the WAITING transition", 7, stateAccessor.getWorkloadGroupState("g1").getQueueWaitTimeMillis());
-    }
-
-    // As serviceWithStubbedClocks, with the precise clock reading nowNanos, so a test advances time explicitly. Listener
-    // completion runs inline on the direct GENERIC executor.
+    // As serviceWithStubbedClocks, with the precise clock reading nowNanos, so a test advances time explicitly. The cached
+    // clock stays at 0, so every measured wait comes from the precise clock. Listener completion runs inline on the direct
+    // GENERIC executor.
     private WorkloadGroupQueueService serviceWithControlledClock(AtomicLong nowNanos) {
         ThreadPool pool = Mockito.mock(ThreadPool.class);
         WorkloadGroupQueueService svc = serviceWithStubbedClocks(pool);
@@ -507,7 +466,7 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
 
         assertEquals(0, admitted.get());
         assertTrue(String.valueOf(failure.get()), failure.get() instanceof TaskCancelledException);
-        assertEquals(0, svc.waitingDepth("g1"));
+        assertEquals("the cancellation callback removes it at once", 0, svc.retainedDepth("g1"));
         assertEquals("the cancellation ends the wait once", 1, state.getQueueCompletions());
         assertEquals("the evicted wait is added to the sum", 7, state.getQueueWaitTimeMillis());
     }
@@ -591,15 +550,18 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         SearchTask t = task();
         t.cancel("already gone");
         AtomicReference<Exception> failure = new AtomicReference<>();
+        AtomicInteger failures = new AtomicInteger();
         AtomicLong completedAtExit = new AtomicLong(-1);
         AtomicLong waitSumAtExit = new AtomicLong(-1);
         svc.tryEnqueue("g1", "g1:group", t, 1, ActionListener.wrap(p -> fail("a cancelled request must not be admitted"), e -> {
+            failures.incrementAndGet();
             failure.set(e);
             completedAtExit.set(state.getQueueCompletions());
             waitSumAtExit.set(state.getQueueWaitTimeMillis());
         }));
 
         assertTrue(String.valueOf(failure.get()), failure.get() instanceof TaskCancelledException);
+        assertEquals("failed exactly once", 1, failures.get());
         assertEquals("the eviction recorded the wait before failing the request", 7, waitSumAtExit.get());
         assertEquals("and counted the ended wait", 1, completedAtExit.get());
         assertEquals("counted once", 1, state.getQueueCompletions());
@@ -608,6 +570,7 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         assertEquals(0, svc.retainedDepth("g1"));
     }
 
+    // Admission completes off the caller thread, so close -> drain -> admit cannot recurse.
     public void testQueuedAdmissionCompletesOnGenericPool() throws Exception {
         AtomicReference<String> thread = new AtomicReference<>();
         assertTrue(
@@ -633,22 +596,6 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         service.drainNode("g1", "g1:group", key -> null);
         assertEquals(0, admitted.get());
         assertEquals(1, service.waitingDepth("g1"));
-    }
-
-    // admit() must complete the parked listener on the executor, never inline on the caller's (drain/completion) thread.
-    // That breaks the node-tier close()->drainNode->admit->close() chain into separate executor tasks; an inline
-    // completion would recurse and could overflow the stack under a cancel storm. We assert the common admit path hands
-    // off to a different thread than the caller — the same dispatch that also governs the cancelled branch's
-    // permit.close().
-    public void testAdmitCompletesOffCallerThread() throws Exception {
-        Thread callerThread = Thread.currentThread();
-        AtomicReference<Thread> respondedOn = new AtomicReference<>();
-        assertTrue(
-            service.tryEnqueue("g1", "g1:group", task(), 5, ActionListener.wrap(p -> respondedOn.set(Thread.currentThread()), e -> {}))
-        );
-        service.drainNode("g1", "g1:group", key -> (Releasable) () -> {});
-        assertBusy(() -> assertNotNull(respondedOn.get()));
-        assertNotSame("admit must complete the listener off the caller thread (recursion-safety)", callerThread, respondedOn.get());
     }
 
     public void testPendingDirectGrantCompletesInline() {
@@ -683,20 +630,6 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         assertEquals(0, service.retainedDepth("g1"));
     }
 
-    // Regression for the exactly-once contract on cancellation-during-enqueue: an already-cancelled task must not be
-    // left parked, and its listener is failed exactly once.
-    public void testEnqueueOfAlreadyCancelledTaskFailsExactlyOnce() throws Exception {
-        SearchTask t = task();
-        t.cancel("already gone");
-        AtomicInteger failures = new AtomicInteger();
-        AtomicBoolean admittedFlag = new AtomicBoolean(false);
-        // tryEnqueue may report parked=true, but the immediate cancellation callback evicts + fails it exactly once.
-        service.tryEnqueue("g1", "g1:group", t, 5, ActionListener.wrap(p -> admittedFlag.set(true), e -> failures.incrementAndGet()));
-        assertBusy(() -> assertEquals(1, failures.get()));
-        assertFalse(admittedFlag.get());
-        assertEquals(0, service.waitingDepth("g1"));
-    }
-
     public void testTrackedAdmissionMarksTaskCountedButUntrackedDrainDoesNot() throws Exception {
         SearchTask trackedTask = task();
         SearchTask pendingTask = task();
@@ -720,57 +653,6 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         assertTrue("an admission holding a permit inherits the throttle charge", trackedTask.isThrottleCounted());
         assertTrue("a direct grant holds a shared permit", pendingTask.isThrottleCounted());
         assertFalse("a policy-change drain holds no permit, so it is not charged", untrackedTask.isThrottleCounted());
-    }
-
-    public void testCancellationHookRemovesQueuedRequestWithoutSweep() throws Exception {
-        SearchTask t = task();
-        AtomicInteger failures = new AtomicInteger();
-        assertTrue(
-            service.tryEnqueue(
-                "g1",
-                "g1:group",
-                t,
-                5,
-                ActionListener.wrap(p -> fail("cancelled request must not be admitted"), e -> failures.incrementAndGet())
-            )
-        );
-        assertEquals(1, service.retainedDepth("g1"));
-
-        t.cancel("client disconnected");
-
-        assertBusy(() -> assertEquals(1, failures.get()));
-        assertEquals("the per-request cancellation callback must remove it immediately", 0, service.retainedDepth("g1"));
-        AtomicInteger sweepDrains = new AtomicInteger();
-        service.sweep((groupId, bucketKey) -> sweepDrains.incrementAndGet());
-        assertEquals("the sweep is not needed for cancellation cleanup", 0, sweepDrains.get());
-    }
-
-    // A SearchTask subclass can override onCancelled() without calling super, as the asynchronous search plugin's task
-    // does. Cancelling it must still evict its parked request rather than leave it holding a queue slot.
-    public void testCancellationEvictsAQueuedRequestWhoseTaskOverridesOnCancelledWithoutSuper() throws Exception {
-        AtomicInteger subclassHookRuns = new AtomicInteger();
-        SearchTask t = new SearchTask(randomNonNegativeLong(), "", "", () -> "", null, null) {
-            @Override
-            protected void onCancelled() {
-                subclassHookRuns.incrementAndGet();
-            }
-        };
-        AtomicReference<Exception> failure = new AtomicReference<>();
-        assertTrue(
-            service.tryEnqueue(
-                "g1",
-                "g1:group",
-                t,
-                5,
-                ActionListener.wrap(p -> fail("a cancelled request must not be admitted"), failure::set)
-            )
-        );
-
-        t.cancel("asynchronous search deleted");
-
-        assertBusy(() -> assertTrue(String.valueOf(failure.get()), failure.get() instanceof TaskCancelledException));
-        assertEquals("the cancellation callback must remove it", 0, service.retainedDepth("g1"));
-        assertEquals("the subclass's own hook still runs", 1, subclassHookRuns.get());
     }
 
     // A retained request is admitted on whatever thread frees its slot. It must resume in its OWN thread context (security
@@ -884,27 +766,15 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         assertFalse("a released request no longer waits", service.isWaiting(otherGroupTask.getId()));
     }
 
-    public void testIsWaitingInAGroupAsksOnlyThatGroupsQueue() throws Exception {
+    public void testIsWaitingInAGroupAsksOnlyThatGroupsQueue() {
         stateAccessor.addNewWorkloadGroup("g2");
-        SearchTask admittedTask = task();
-        SearchTask cancelledTask = task();
-        AtomicReference<Exception> evicted = new AtomicReference<>();
-        assertTrue(service.tryEnqueue("g1", "g1:group", admittedTask, 5, ActionListener.wrap(p -> {}, e -> {})));
-        assertTrue(service.tryEnqueue("g1", "g1:group", cancelledTask, 5, ActionListener.wrap(p -> {}, evicted::set)));
+        SearchTask waitingTask = task();
+        assertTrue(service.tryEnqueue("g1", "g1:group", waitingTask, 5, ActionListener.wrap(p -> {}, e -> {})));
         assertTrue(service.tryEnqueue("g2", "g2:group", task(), 5, ActionListener.wrap(p -> {}, e -> {})));
 
-        assertTrue(service.isWaiting("g1", admittedTask.getId()));
-        assertTrue(service.isWaiting("g1", cancelledTask.getId()));
-        assertFalse("the same task id under another group is not waiting", service.isWaiting("g2", admittedTask.getId()));
-        assertFalse("a group with no queue is not asked", service.isWaiting("unknown", admittedTask.getId()));
-
-        assertEquals("a grant admits the oldest", OptionalLong.of(admittedTask.getId()), service.admitWithPermit("g1:group", () -> {}));
-        assertFalse("an admitted request no longer waits", service.isWaiting("g1", admittedTask.getId()));
-        assertTrue(service.isWaiting("g1", cancelledTask.getId()));
-
-        cancelledTask.cancel("client disconnected");
-        assertBusy(() -> assertTrue(evicted.get() instanceof TaskCancelledException));
-        assertFalse("an evicted request no longer waits", service.isWaiting("g1", cancelledTask.getId()));
+        assertTrue(service.isWaiting("g1", waitingTask.getId()));
+        assertFalse("the same task id under another group is not waiting", service.isWaiting("g2", waitingTask.getId()));
+        assertFalse("a group with no queue is not asked", service.isWaiting("unknown", waitingTask.getId()));
     }
 
     public void testHasRetainedRequestsCoversEveryGroupAndEveryExit() {

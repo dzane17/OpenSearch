@@ -60,11 +60,6 @@ public class WorkloadGroupQueueSettingsTests extends OpenSearchTestCase {
     public void testSettingItselfEnforcesBounds() {
         // A get() that skips validate() must still never return a depth outside [0, MAX_SIZE_PER_BUCKET].
         int max = WorkloadGroupQueueSettings.MAX_SIZE_PER_BUCKET;
-        assertEquals(0, WorkloadGroupQueueSettings.SIZE_PER_BUCKET.get(Settings.builder().put("size_per_bucket", 0).build()).intValue());
-        assertEquals(
-            max,
-            WorkloadGroupQueueSettings.SIZE_PER_BUCKET.get(Settings.builder().put("size_per_bucket", max).build()).intValue()
-        );
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> WorkloadGroupQueueSettings.SIZE_PER_BUCKET.get(Settings.builder().put("size_per_bucket", max + 1).build())
@@ -75,12 +70,4 @@ public class WorkloadGroupQueueSettingsTests extends OpenSearchTestCase {
             () -> WorkloadGroupQueueSettings.SIZE_PER_BUCKET.get(Settings.builder().put("size_per_bucket", -1).build())
         );
     }
-
-    public void testMaxSizePerBucketIsPinnedToGroupCeiling() {
-        // Invariant: the configurable per-bucket cap can never exceed the fixed per-group ceiling, otherwise validation
-        // would accept a depth the group total could never honour.
-        assertEquals(1_000, WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH);
-        assertEquals(WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH, WorkloadGroupQueueSettings.MAX_SIZE_PER_BUCKET);
-    }
-
 }

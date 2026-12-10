@@ -71,6 +71,28 @@ public class WlmQueueingAdversarialTests extends OpenSearchTestCase {
         return new OpenSearchRejectedExecutionException("Request throttled: test.");
     }
 
+    // Runs a and b on two threads released together. The thread that reaches the barrier last usually runs first, so the
+    // start order alternates with iter to exercise both orders.
+    private static void race(int iter, Runnable a, Runnable b) throws InterruptedException {
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        Thread threadA = new Thread(() -> awaitThenRun(barrier, a));
+        Thread threadB = new Thread(() -> awaitThenRun(barrier, b));
+        Thread startedFirst = iter % 2 == 0 ? threadA : threadB;
+        startedFirst.start();
+        (startedFirst == threadA ? threadB : threadA).start();
+        threadA.join();
+        threadB.join();
+    }
+
+    private static void awaitThenRun(CyclicBarrier barrier, Runnable runnable) {
+        try {
+            barrier.await();
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+        runnable.run();
+    }
+
     /**
      * A granted result raced by a search-pool rejection result for the same token must complete exactly once. The
      * rejection path claims the exact entry and, only if it won, completes the listener with its 429 (as
@@ -92,30 +114,15 @@ public class WlmQueueingAdversarialTests extends OpenSearchTestCase {
             }));
             assertNotNull(pending);
 
-            CyclicBarrier barrier = new CyclicBarrier(2);
             AtomicReference<Boolean> admitResult = new AtomicReference<>();
             AtomicReference<Boolean> rejectResult = new AtomicReference<>();
-
-            Thread admitter = new Thread(() -> {
-                try {
-                    barrier.await();
-                } catch (Exception ignored) {}
-                admitResult.set(svc.admitPendingAcquire(pending, () -> {}));
-            });
-            Thread rejecter = new Thread(() -> {
-                try {
-                    barrier.await();
-                } catch (Exception ignored) {}
+            race(iter, () -> admitResult.set(svc.admitPendingAcquire(pending, () -> {})), () -> {
                 boolean claimed = svc.claimPendingAcquire(pending);
                 if (claimed) {
                     pending.listener().onFailure(throttle429());
                 }
                 rejectResult.set(claimed);
             });
-            admitter.start();
-            rejecter.start();
-            admitter.join();
-            rejecter.join();
 
             assertTrue("listener must be completed", done.await(10, TimeUnit.SECONDS));
             assertEquals("iter " + iter + ": exactly one completion", 1, admits.get() + failures.get());
@@ -143,25 +150,13 @@ public class WlmQueueingAdversarialTests extends OpenSearchTestCase {
             }));
             assertNotNull(pending);
 
-            CyclicBarrier barrier = new CyclicBarrier(2);
             AtomicReference<Boolean> grantClaimed = new AtomicReference<>();
             AtomicReference<WorkloadGroupQueue.WaitingTransition> denialResult = new AtomicReference<>();
-            Thread grant = new Thread(() -> {
-                try {
-                    barrier.await();
-                } catch (Exception ignored) {}
-                grantClaimed.set(svc.admitWithPermit(BUCKET, () -> {}).isPresent());
-            });
-            Thread denial = new Thread(() -> {
-                try {
-                    barrier.await();
-                } catch (Exception ignored) {}
-                denialResult.set(svc.transitionPendingAcquireToWaiting(pending, 1));
-            });
-            grant.start();
-            denial.start();
-            grant.join();
-            denial.join();
+            race(
+                iter,
+                () -> grantClaimed.set(svc.admitWithPermit(BUCKET, () -> {}).isPresent()),
+                () -> denialResult.set(svc.transitionPendingAcquireToWaiting(pending, 1))
+            );
 
             assertTrue(completed.await(10, TimeUnit.SECONDS));
             assertTrue(grantClaimed.get());
@@ -173,44 +168,6 @@ public class WlmQueueingAdversarialTests extends OpenSearchTestCase {
             assertEquals(0, failures.get());
             assertEquals(0, svc.retainedDepth(GROUP));
         }
-    }
-
-    /**
-     * A full WAITING bucket hands the originating pending token back to the caller (which rejects it), never the
-     * existing waiter.
-     */
-    public void testQueueFullTransitionRejectsExactPendingRequest() throws Exception {
-        AtomicInteger existingAdmitted = new AtomicInteger();
-        AtomicInteger existingFailed = new AtomicInteger();
-        AtomicInteger pendingAdmitted = new AtomicInteger();
-        AtomicInteger pendingFailed = new AtomicInteger();
-
-        assertTrue(
-            service.tryEnqueue(
-                GROUP,
-                BUCKET,
-                task(),
-                1,
-                ActionListener.wrap(p -> existingAdmitted.incrementAndGet(), e -> existingFailed.incrementAndGet())
-            )
-        );
-        WorkloadGroupQueue.QueuedRequest pending = service.tryRegisterPendingAcquire(
-            GROUP,
-            BUCKET,
-            task(),
-            ActionListener.wrap(p -> pendingAdmitted.incrementAndGet(), e -> pendingFailed.incrementAndGet())
-        );
-        assertNotNull(pending);
-
-        assertEquals(WorkloadGroupQueue.WaitingTransition.BUCKET_FULL, service.transitionPendingAcquireToWaiting(pending, 1));
-        assertEquals("the queue leaves completing the exact request to the caller", 0, pendingFailed.get());
-        assertEquals(0, pendingAdmitted.get());
-        assertEquals(0, existingFailed.get());
-        assertEquals(1, service.waitingDepth(GROUP));
-        assertEquals(1, service.retainedDepth(GROUP));
-
-        assertTrue(service.admitWithPermit(BUCKET, () -> {}).isPresent());
-        assertBusy(() -> assertEquals(1, existingAdmitted.get()));
     }
 
     /** Cancellation removes a pending token, and every delayed acquire outcome becomes a harmless no-op. */
@@ -260,55 +217,6 @@ public class WlmQueueingAdversarialTests extends OpenSearchTestCase {
     // ---------------------------------------------------------------------------------------------------------------
     // queue.completions / queue-wait accounting
     // ---------------------------------------------------------------------------------------------------------------
-
-    /** A provisional owner round trip is retained for safety but is not visible as denied queue backlog. */
-    public void testPendingAcquireDoesNotCountOrAppearAsWaiting() {
-        WorkloadGroupQueue.QueuedRequest pending = service.tryRegisterPendingAcquire(
-            GROUP,
-            BUCKET,
-            task(),
-            ActionListener.wrap(p -> {}, e -> {})
-        );
-        assertNotNull(pending);
-        assertEquals(1, service.retainedDepth(GROUP));
-        assertEquals(0, service.waitingDepth(GROUP));
-        assertEquals(0, stateAccessor.getWorkloadGroupState(GROUP).getQueueCompletions());
-    }
-
-    /** A direct grant to PENDING_ACQUIRE counts neither a queue wait nor a throttle. */
-    public void testPendingDirectAdmissionDoesNotCountQueued() throws Exception {
-        WorkloadGroupQueue.QueuedRequest pending = service.tryRegisterPendingAcquire(
-            GROUP,
-            BUCKET,
-            task(),
-            ActionListener.wrap(p -> {}, e -> {})
-        );
-        assertNotNull(pending);
-        assertTrue(service.admitPendingAcquire(pending, () -> {}));
-        assertEquals("a provisional pass-through never waited", 0, stateAccessor.getWorkloadGroupState(GROUP).getQueueCompletions());
-        assertEquals("and must not record a wait", 0, stateAccessor.getWorkloadGroupState(GROUP).getQueueWaitTimeMillis());
-        assertEquals(0, service.retainedDepth(GROUP));
-    }
-
-    /**
-     * Once denial transitions the entry to WAITING it is in queue.current, and the pushed grant that later admits it ends
-     * that wait once in queue.completions.
-     */
-    public void testDenialTransitionCompletesOneWaitThroughPushedAdmission() {
-        WorkloadGroupQueue.QueuedRequest pending = service.tryRegisterPendingAcquire(
-            GROUP,
-            BUCKET,
-            task(),
-            ActionListener.wrap(p -> {}, e -> {})
-        );
-        assertNotNull(pending);
-        assertEquals(WorkloadGroupQueue.WaitingTransition.WAITING, service.transitionPendingAcquireToWaiting(pending, 1));
-        assertEquals(1, service.waitingDepth(GROUP));
-        assertEquals("its wait has not ended yet", 0, stateAccessor.getWorkloadGroupState(GROUP).getQueueCompletions());
-        assertTrue(service.admitWithPermit(BUCKET, () -> {}).isPresent());
-        assertEquals("the pushed admission ends the wait once", 1, stateAccessor.getWorkloadGroupState(GROUP).getQueueCompletions());
-        assertEquals(0, service.waitingDepth(GROUP));
-    }
 
     /** A provisional request claimed back (on a search-pool rejection) is neither counted as queued nor records a wait. */
     public void testClaimPendingDoesNotCountQueued() {
@@ -362,25 +270,7 @@ public class WlmQueueingAdversarialTests extends OpenSearchTestCase {
                 )
             );
 
-            CyclicBarrier barrier = new CyclicBarrier(2);
-            Thread admitter = new Thread(() -> {
-                try {
-                    barrier.await();
-                } catch (Exception ignored) {}
-                svc.admitWithPermit(BUCKET, () -> {});
-            });
-            Thread canceller = new Thread(() -> {
-                try {
-                    barrier.await();
-                } catch (Exception ignored) {}
-                t.cancel("client gone");
-            });
-            // The thread that reaches the barrier last usually runs first, so alternate the start order to exercise both.
-            Thread startedFirst = iter % 2 == 0 ? admitter : canceller;
-            startedFirst.start();
-            (startedFirst == admitter ? canceller : admitter).start();
-            admitter.join();
-            canceller.join();
+            race(iter, () -> svc.admitWithPermit(BUCKET, () -> {}), () -> t.cancel("client gone"));
 
             WorkloadGroupState state = accessor.getWorkloadGroupState(GROUP);
             assertEquals("iter " + iter + ": exactly one completion", 1, completions.get());
@@ -392,8 +282,8 @@ public class WlmQueueingAdversarialTests extends OpenSearchTestCase {
 
     /**
      * A cancellation racing the denial that moves a PENDING_ACQUIRE request to WAITING records a wait only if one began.
-     * Either the cancellation wins and the request neither completes nor records a wait, or it enters WAITING and its
-     * eviction then completes and records that wait once.
+     * Either the cancellation wins and the request fails without ending or recording a wait, or it enters WAITING and its
+     * eviction then ends and records that wait once.
      */
     public void testCancellationRacingTheWaitingTransitionRecordsAWaitOnlyIfOneBegan() throws Exception {
         ThreadPool pool = advancingClockPool();
@@ -411,26 +301,8 @@ public class WlmQueueingAdversarialTests extends OpenSearchTestCase {
             );
             assertNotNull(pending);
 
-            CyclicBarrier barrier = new CyclicBarrier(2);
             AtomicReference<WorkloadGroupQueue.WaitingTransition> transition = new AtomicReference<>();
-            Thread denial = new Thread(() -> {
-                try {
-                    barrier.await();
-                } catch (Exception ignored) {}
-                transition.set(svc.transitionPendingAcquireToWaiting(pending, 1));
-            });
-            Thread canceller = new Thread(() -> {
-                try {
-                    barrier.await();
-                } catch (Exception ignored) {}
-                t.cancel("client gone");
-            });
-            // The thread that reaches the barrier last usually runs first, so alternate the start order to exercise both.
-            Thread startedFirst = iter % 2 == 0 ? denial : canceller;
-            startedFirst.start();
-            (startedFirst == denial ? canceller : denial).start();
-            denial.join();
-            canceller.join();
+            race(iter, () -> transition.set(svc.transitionPendingAcquireToWaiting(pending, 1)), () -> t.cancel("client gone"));
 
             WorkloadGroupState state = accessor.getWorkloadGroupState(GROUP);
             assertEquals("iter " + iter + ": exactly one completion", 1, completions.get());

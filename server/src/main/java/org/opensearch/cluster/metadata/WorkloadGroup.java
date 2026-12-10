@@ -134,13 +134,8 @@ public class WorkloadGroup extends AbstractDiffable<WorkloadGroup> implements To
             WorkloadGroupThrottleSettings.validateMergedConfig(mutableWorkloadGroupFragment.getThrottling());
             WorkloadGroupQueueSettings.validate(mutableWorkloadGroupFragment.getQueue());
         }
-        // A queue is deliberately NOT required to come with a throttle limit. Queueing engages only on a throttle denial,
-        // so a queue configured without one is simply inert: admission never reaches the queue, and the queue object is
-        // allocated lazily on first retained request. Rejecting the combination would make disabling a throttle
-        // destructive (validation runs against the MERGED config, so clearing throttling.* would force clearing queue.*
-        // in the same request), and since these checks also run on the cluster-state read path, it would turn a group
-        // persisted by a more permissive build into unreadable metadata. WorkloadGroupService releases any existing
-        // backlog untracked once the last throttle tier is removed.
+        // A queue without a throttle limit is allowed and inert, since queueing engages only on a throttle denial.
+        // Rejecting it would force clearing queue.* whenever throttling.* is cleared.
 
         this.name = name;
         this._id = _id;

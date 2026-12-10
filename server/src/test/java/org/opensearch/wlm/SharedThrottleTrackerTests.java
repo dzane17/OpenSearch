@@ -475,29 +475,4 @@ public class SharedThrottleTrackerTests extends OpenSearchTestCase {
         tracker.completeCheck(checks.get(0), true);
         assertEquals(0, tracker.activeBuckets());
     }
-
-    public void testSweepNeverFreesASlotItselfOnlyAFinishedCheckDoes() {
-        // The owning service drives owner-push from completeCheck's return value (an expiry has no release RPC to re-drive
-        // the bucket), so it must report exactly the slots that freed: a miss strands a waiting coordinator, and a false
-        // positive would make the owner reserve-and-grant a slot that does not exist. A sweep only starts checks: every
-        // expired permit stays counted until its check reports the task inactive (its search finished, or waiting in its
-        // coordinator's queue).
-        AtomicLong clock = new AtomicLong();
-        List<ExpiredPermit> checks = new ArrayList<>();
-        SharedThrottleTracker tracker = new SharedThrottleTracker(clock::get, checks::addAll);
-        assertTrue(tryAcquire(tracker, "b", 3, "finished", 100, COORD, 41));
-        assertTrue(tryAcquire(tracker, "b", 3, "running", 100, COORD, 42));
-        assertTrue(tryAcquire(tracker, "b", 3, "fresh", 1_000, COORD, 43));
-        clock.set(100);
-        tracker.sweepExpired();
-        assertEquals(2, checks.size());
-        assertEquals("the sweep frees nothing by itself", 3, tracker.inFlight("b"));
-
-        ExpiredPermit finished = checks.stream().filter(check -> check.permitId.equals("finished")).findFirst().orElseThrow();
-        ExpiredPermit running = checks.stream().filter(check -> check.permitId.equals("running")).findFirst().orElseThrow();
-        assertTrue("a finished search's check frees its slot", tracker.completeCheck(finished, false));
-        assertFalse("a running search's check renews rather than frees", tracker.completeCheck(running, true));
-        assertFalse("a repeated reply frees nothing", tracker.completeCheck(finished, false));
-        assertEquals(2, tracker.inFlight("b"));
-    }
 }

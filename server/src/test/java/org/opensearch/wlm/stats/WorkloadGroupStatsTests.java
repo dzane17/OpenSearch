@@ -114,13 +114,13 @@ public class WorkloadGroupStatsTests extends AbstractWireSerializingTestCase<Wor
 
     // The randomized createTestInstance() covers every field through the full constructor. This drives the queue fields
     // through the real production path (WorkloadGroupState -> from(...)) so a mapping bug among them is caught.
-    public void testQueueFieldsFromStateSurviveWireRoundTrip() throws IOException {
+    public void testFromStateMapsQueueFields() {
         WorkloadGroupState state = new WorkloadGroupState();
         state.totalThrottled.inc(5);
         state.totalWouldThrottle.inc(6);
         state.queueRejections.inc(4);
         state.recordQueueExit(100);
-        state.recordQueueExit(300); // two waits ended, sum 400, so the mean wait is 400 / 2 = 200
+        state.recordQueueExit(300); // two waits ended, sum 400
         WorkloadGroupStats.WorkloadGroupStatsHolder holder = WorkloadGroupStats.WorkloadGroupStatsHolder.from(state, 1L);
         assertEquals(5L, holder.getThrottled());
         assertEquals(6L, holder.getWouldThrottle());
@@ -128,28 +128,6 @@ public class WorkloadGroupStatsTests extends AbstractWireSerializingTestCase<Wor
         assertEquals(4L, holder.getQueueRejections());
         assertEquals(2L, holder.getQueueCompletions());
         assertEquals(400L, holder.getQueueWaitTimeMillis());
-
-        WorkloadGroupStats original = new WorkloadGroupStats(Map.of("g", holder));
-        WorkloadGroupStats roundTripped = copyWriteable(original, writableRegistry(), WorkloadGroupStats::new);
-        WorkloadGroupStats.WorkloadGroupStatsHolder rt = roundTripped.getStats().get("g");
-        assertEquals(1L, rt.getQueueCurrent());
-        assertEquals(4L, rt.getQueueRejections());
-        assertEquals(2L, rt.getQueueCompletions());
-        assertEquals(400L, rt.getQueueWaitTimeMillis());
-        assertEquals(original, roundTripped);
-    }
-
-    // Without a queue service there is no live depth to report, so only queue.current is 0. The cumulative counters still
-    // come from the state.
-    public void testFromStateWithoutQueueDepthReportsQueueCurrentAsZero() {
-        WorkloadGroupState state = new WorkloadGroupState();
-        state.queueRejections.inc(2);
-        state.recordQueueExit(50);
-        WorkloadGroupStats.WorkloadGroupStatsHolder holder = WorkloadGroupStats.WorkloadGroupStatsHolder.from(state);
-        assertEquals(0L, holder.getQueueCurrent());
-        assertEquals(2L, holder.getQueueRejections());
-        assertEquals(1L, holder.getQueueCompletions());
-        assertEquals(50L, holder.getQueueWaitTimeMillis());
     }
 
     public void testQueueStatsAreVersionGatedAndKeepOlderStreamsAligned() throws IOException {

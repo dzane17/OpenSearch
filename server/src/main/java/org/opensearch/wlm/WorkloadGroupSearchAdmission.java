@@ -27,10 +27,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Admits searches and scroll pages through the workload group {@linkplain WorkloadGroupAdmissionPolicy policies} (resource
  * limits, then throttle); the first refusal releases the permits already granted and fails the request. Creating a point in
  * time is admitted unchecked.
- * <p>
- * It never parks a request that runs on an unregistered task. Create-PIT, the one search known to do so, is admitted
- * without being charged. Every request that can wait is on a registered task, which cancellation removes from the queue,
- * so the wait needs no separate bound (see {@link SearchAdmission#admit}).
  *
  * @opensearch.internal
  */
@@ -66,19 +62,14 @@ public final class WorkloadGroupSearchAdmission implements SearchAdmission {
 
     @Override
     public void admit(Task task, ActionRequest request, ActionListener<Releasable> listener) {
-        // Creating a point in time is admitted unchecked: it only opens a reader context on each shard and runs no query.
-        // The searches that later use the point in time are checked and throttled.
+        // Creating a point in time is admitted unchecked, since it only opens a reader context on each shard and runs no query.
+        // It also runs on an unregistered task that cancellation cannot evict, so it must never wait in the queue. The
+        // searches that later use the point in time are checked and throttled.
         if (task instanceof WorkloadGroupTask == false || CreatePitAction.NAME.equals(task.getAction())) {
             listener.onResponse(NOOP_PERMIT);
             return;
         }
-        // A scroll page or point-in-time search queues like any other search. Waiting does not renew its keep_alive, so one
-        // that waits longer than that finds its shard contexts gone and fails with a 404 (search context missing) when it
-        // runs. Accepted, since with no free permit it could not have run before the contexts expired anyway.
-        // Accepted too, a parked scroll page is not cancelled when its client disconnects (_search/scroll does not cancel on
-        // disconnect) and gets no cancel_after_time_interval timer, so a page whose client gave up still runs when a slot
-        // frees and moves the scroll past that page. Any page that outlasts the client's timeout already does this, and
-        // queueing only lengthens the window.
+        // Scroll and PIT searches queue too. A wait longer than keep_alive fails with search context missing.
         admitFrom(0, (WorkloadGroupTask) task, request, new ArrayList<>(), listener);
     }
 

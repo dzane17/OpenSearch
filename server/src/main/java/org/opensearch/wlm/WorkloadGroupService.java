@@ -883,17 +883,8 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         listener.onResponse(null);
     }
 
-    // Node-tier queue-then-reject: holds the request instead of rejecting if the group queues and both the request's
-    // bucket and the group have room. A retained request holds no thread — only its listener and open connection — and is
-    // admitted at once if a slot freed while it was being parked, or later by a node-permit handoff, the recovery sweep,
-    // or a live-configuration drain, or evicted by task cancellation: a search's on client disconnect or its
-    // cancel_after_time_interval, a scroll page's only through the tasks API (see WorkloadGroupSearchAdmission#admit).
-    // There is no queue timeout. When the request leaves the queue, admitted or cancelled, its wait is recorded in
-    // queue.wait_time_in_millis and counted in queue.completions.
-    // Intentional: MONITOR never parks or queues a request (a shared-tier one still waits for the owner's answer); it
-    // observes (total_would_throttle) and
-    // admits through deliverThrottleBreach, so the queue stats stay 0.
-    // A request that does not park gets the breach here: the queue-full wording if the group queues but had no room.
+    // Parks a node-tier breach if the group queues and has room, else delivers the breach (the queue-full wording if the
+    // group queues but had no room). MONITOR never parks.
     private void parkOrRejectNodeTierBreach(ThrottlePlan plan, WorkloadGroupTask task, ActionListener<Releasable> listener) {
         final WorkloadGroupQueueService qs = queueService;
         final String groupId = plan.workloadGroup().get_id();

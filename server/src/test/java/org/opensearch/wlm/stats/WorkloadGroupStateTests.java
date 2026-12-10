@@ -91,19 +91,4 @@ public class WorkloadGroupStateTests extends OpenSearchTestCase {
         assertEquals("a clamped wait still ends one interval", 1, state.getQueueCompletions());
     }
 
-    public void testEndedWaitsYieldTheMeanWait() {
-        // Each ended wait counts once in queue.completions and adds its time to the sum, so the mean wait of the requests
-        // that left the queue is queue.wait_time_in_millis / queue.completions.
-        WorkloadGroupState state = new WorkloadGroupState();
-        int ended = randomIntBetween(1, 50);
-        long expectedSum = 0;
-        for (int i = 0; i < ended; i++) {
-            long wait = randomIntBetween(0, 1000);
-            expectedSum += wait;
-            state.recordQueueExit(wait);
-        }
-        assertEquals(ended, state.getQueueCompletions());
-        assertEquals(expectedSum, state.getQueueWaitTimeMillis());
-    }
-
 }

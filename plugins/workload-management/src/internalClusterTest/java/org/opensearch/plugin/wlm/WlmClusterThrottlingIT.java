@@ -255,19 +255,13 @@ public class WlmClusterThrottlingIT extends OpenSearchIntegTestCase {
     }
 
     /**
-     * Shared-tier QUEUEING via owner-push, on a shared-ONLY group (no {@code node_limit}). A request denied at the shared
-     * limit is PARKED on its coordinator, and the bucket owner pushes it a grant when a slot frees — with no node-tier
-     * drain to fall back on, so the cross-node owner-push path is the only way the parked request can complete.
-     * <p>
-     * The request is retained in the coordinator's queue BEFORE the shared acquire is sent, so a grant can never arrive
-     * to find an empty queue and deregister the waiter, which would otherwise strand the request.
+     * A request denied at the shared limit of a shared-only group parks, and the owner's push grant is the only way it can complete.
      */
     public void testSharedTierQueuesAndDrainsViaOwnerPush() throws Exception {
         String indexName = "shared_queue_index";
         setWlmMode("enabled");
 
-        // shared_limit=1, node_limit unset, queue.size_per_bucket=5: one request runs cluster-wide; the rest PARK and drain
-        // via owner-push.
+        // With shared_limit=1 and no node_limit, one request runs cluster-wide and the rest park until the owner pushes a grant.
         SharedGroup group = setUpSharedOnlyGroup("shared_queue_test_group", "wlm_shared_queue_group", indexName, indexName, 1, 5);
         List<String> coordinators = List.of(internalCluster().getNodeNames());
 
@@ -283,8 +277,7 @@ public class WlmClusterThrottlingIT extends OpenSearchIntegTestCase {
             long throttledBefore = getThrottled(group.id);
             completedBefore = getQueueCompletions(group.id);
 
-            // Second search on a DIFFERENT coordinator: the shared limit is reached, so instead of a 429 it must be PARKED
-            // and registered for owner-push. It is NOT throttled.
+            // The second search, on another coordinator, parks instead of getting a 429.
             ActionFuture<SearchResponse> secondSearch = blockingSearchVia(coordinators.get(1), indexName).execute();
             second = secondSearch;
             assertBusy(
@@ -296,9 +289,7 @@ public class WlmClusterThrottlingIT extends OpenSearchIntegTestCase {
             assertEquals("a parked request must not be counted as throttled", throttledBefore, getThrottled(group.id));
             assertEquals("the parked request's wait has not ended", completedBefore, getQueueCompletions(group.id));
         } finally {
-            // Release the blocks. The first completes and frees the single shared slot; the owner pushes a grant to the
-            // coordinator holding the parked second search, which then completes. With no node tier, this can ONLY happen
-            // via cross-node (or local-owner) owner-push.
+            // The first search frees the shared slot, and with no node tier only the owner's push grant can admit the second.
             disableBlocks(plugins);
         }
         assertNotNull("the first (blocking) search must complete", first.actionGet(TIMEOUT));

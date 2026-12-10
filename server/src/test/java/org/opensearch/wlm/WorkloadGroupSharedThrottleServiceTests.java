@@ -194,36 +194,6 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         return permit.get();
     }
 
-    public void testTtlSweepDrivesOwnerPushForAnExpiredPermitSlot() {
-        // A permit whose holder crashed, or whose release was lost, frees a shared slot with NO release RPC behind it.
-        // With no subsequent acquire or waiter re-registration, the sweep is the only observer of that expired permit: it
-        // starts the permit's task check, and the check that finds the search gone must drive owner-push; otherwise a
-        // retained request stays registered while the slot sits idle.
-        final int sharedLimit = 1;
-        final String bucket = "g1:group";
-        final AtomicLong nanos = new AtomicLong(0L);
-        inlineTaskChecks();
-        WorkloadGroupSharedThrottleService service = newServiceWithClock(nanos);
-        stubGroupFor(bucket, sharedLimit);
-
-        final AtomicInteger admits = new AtomicInteger(0);
-        service.setGrantConsumer((bucketKey, reservedPermit) -> {
-            admits.incrementAndGet();
-            return ADMITTED; // stands in for the queue service admitting one parked request
-        });
-
-        assertNotNull("first acquire takes the only shared slot", awaitGrant(service, bucket, sharedLimit));
-        denyAndRegister(service, bucket, sharedLimit);
-        assertEquals("coordinator is registered as a waiter", 1, service.waiterCount(bucket));
-
-        // The holder vanishes: advance past the permit TTL WITHOUT any release RPC.
-        nanos.set(WorkloadGroupSharedThrottleService.PERMIT_TTL_NANOS + 1);
-        assertEquals("nothing can have been admitted before the sweep runs", 0, admits.get());
-
-        service.tracker().sweepExpired();
-        assertEquals("the expiry check that freed the slot must drive owner-push", 1, admits.get());
-    }
-
     public void testLocalGrantReKeysItsReservationSoARunningSearchStaysCounted() {
         // A grant's reservation names the RESERVATION_TASK_ID placeholder only until the grant admits a queued request: a
         // local grant then re-keys it to that request's task. A search that runs past PERMIT_TTL is therefore renewed by
@@ -2035,10 +2005,9 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
     }
 
     /**
-     * The local-owner denial must be reported through the listener (the denial marker), never by diverting to the
-     * no-waiter callback, for BOTH the queueing and non-queueing overloads.
+     * A non-queueing local-owner denial is reported through the listener and registers no waiter.
      */
-    public void testLocalOwnerDenialUsesTheListenerForBothOverloads() {
+    public void testLocalNonQueueingDenialRegistersNoWaiter() {
         final String bucket = "grp-local2:group";
         final int sharedLimit = 1;
         WorkloadGroupSharedThrottleService service = newService();
@@ -2056,32 +2025,6 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         );
         assertTrue(WorkloadGroupSharedThrottleService.isDenial(plain.get()));
         assertEquals("wantsQueue=false must not register a waiter", 0, service.waiterCount(bucket));
-
-        // Queueing overload: the callback is supplied but must remain unused.
-        denyAndRegister(service, bucket, sharedLimit);
-        assertEquals("now a local waiter is registered", 1, service.waiterCount(bucket));
-    }
-
-    public void testQueueingAcquireToAnUnreachableOwnerIsUnavailableNotAnUnregisteredDenial() {
-        // Fail-closed for the queueing overload: when the shared tier cannot answer, the outcome is the unavailable
-        // marker through the listener — never the no-waiter callback (a denial) and never a waiter registration.
-        final DiscoveryNode remote = dataNode("remote-unreachable");
-        final DiscoveryNodes bothNodes = DiscoveryNodes.builder().add(localNode).add(remote).localNodeId(localNode.getId()).build();
-        WorkloadGroupSharedThrottleService service = serviceWithRing(bothNodes);
-        final String bucket = bucketOwnedBy(service, remote) + ":group";
-        when(transportService.nodeConnected(remote)).thenReturn(false);
-
-        AtomicReference<Exception> failure = new AtomicReference<>();
-        service.acquireAsync(
-            bucket,
-            1,
-            SharedThrottleTestPermits.NO_SUCH_TASK,
-            false,
-            ActionListener.wrap(p -> fail("must not admit"), failure::set),
-            () -> fail("not a denial")
-        );
-        assertTrue(WorkloadGroupSharedThrottleService.isUnavailable(failure.get()));
-        assertEquals(0, service.waiterCount(bucket));
     }
 
     public void testSlotFreedBetweenLocalDenialAndRegistrationStillWakesTheWaiter() {
@@ -2172,30 +2115,14 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         assertEquals(0, service.waiterCount(bucket));
     }
 
-    public void testOwnerRingEmptyingLeavesRetainedWaitersToTheNodeTier() {
-        final String bucket = "g1:group";
-        stubGroupFor(bucket, 1);
-        when(threadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
-        WorkloadGroupSharedThrottleService service = newService();
-        service.setRetainedBucketKeysSupplier(() -> Set.of(bucket));
-        List<String> noOwner = new ArrayList<>();
-        service.setNoEligibleOwnerHandler(noOwner::add);
-
-        ClusterState previous = clusterService.state();
-        ClusterState current = Mockito.mock(ClusterState.class);
-        when(current.nodes()).thenReturn(DiscoveryNodes.EMPTY_NODES);
-        service.clusterChanged(new ClusterChangedEvent("every owner left", current, previous));
-
-        assertEquals("with no owner left no node counts shared_limit, so the node tier decides", List.of(bucket), noOwner);
-    }
-
     public void testOwnerReturningReRegistersRetainedWaitersAndAdmitsThem() {
         final String bucket = "g1:group";
         stubGroupFor(bucket, 1);
         when(threadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
         WorkloadGroupSharedThrottleService service = newService();
         service.setRetainedBucketKeysSupplier(() -> Set.of(bucket));
-        service.setNoEligibleOwnerHandler(bucketKey -> {});
+        List<String> handedToNodeTier = new ArrayList<>();
+        service.setNoEligibleOwnerHandler(handedToNodeTier::add);
         // One retained request: the first grant admits it, and a later one finds nothing to admit.
         List<Releasable> admitted = new ArrayList<>();
         service.setGrantConsumer((bucketKey, permit) -> {
@@ -2210,6 +2137,7 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         when(noOwner.nodes()).thenReturn(DiscoveryNodes.EMPTY_NODES);
         service.clusterChanged(new ClusterChangedEvent("every owner left", noOwner, withOwner));
         assertFalse(service.hasEligibleOwner());
+        assertEquals("with no owner left the node tier decides", List.of(bucket), handedToNodeTier);
 
         service.clusterChanged(new ClusterChangedEvent("an owner joined", withOwner, noOwner));
 

@@ -9,7 +9,6 @@
 package org.opensearch.wlm;
 
 import org.opensearch.action.search.SearchTask;
-import org.opensearch.common.lease.Releasable;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.test.OpenSearchTestCase;
 
@@ -38,6 +37,7 @@ public class WorkloadGroupQueueTests extends OpenSearchTestCase {
         WorkloadGroupQueue queue = new WorkloadGroupQueue();
         assertFalse(queue.offer(req("g:group"), 0));
         assertEquals(0, queue.retainedDepth());
+        assertFalse(queue.bucketKeys().contains("g:group"));
     }
 
     public void testOfferUpToBucketCapacityThenReject() {
@@ -102,6 +102,8 @@ public class WorkloadGroupQueueTests extends OpenSearchTestCase {
     }
 
     public void testCombinedGroupCeilingCountsPendingAndWaiting() {
+        // The ceiling bounds attacker-controlled bucket cardinality (one bucket per principal). A rejection must leave no
+        // empty bucket, because a present bucket key means the bucket retains a request.
         WorkloadGroupQueue queue = new WorkloadGroupQueue();
         int waiting = WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH / 2;
         for (int i = 0; i < waiting; i++) {
@@ -114,6 +116,7 @@ public class WorkloadGroupQueueTests extends OpenSearchTestCase {
         assertEquals(waiting, queue.waitingDepth());
         assertFalse(queue.offerPendingAcquire(pending("g:username:pending-overflow")));
         assertFalse(queue.offer(req("g:username:waiting-overflow"), 1));
+        assertFalse(queue.bucketKeys().contains("g:username:waiting-overflow"));
         assertEquals(WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH, queue.retainedDepth());
     }
 
@@ -156,47 +159,6 @@ public class WorkloadGroupQueueTests extends OpenSearchTestCase {
         assertEquals(0, queue.waitingDepth());
     }
 
-    public void testGroupCeilingRejectsOnceTotalDepthIsReached() {
-        // The fixed per-group ceiling bounds the coordinator's parked footprint regardless of bucket cardinality:
-        // username/role bucket keys come from the request principal, so a purely per-bucket cap would let unbounded
-        // distinct principals each allocate size_per_bucket slots. One request per bucket isolates the ceiling from the
-        // per-bucket cap.
-        WorkloadGroupQueue queue = new WorkloadGroupQueue();
-        for (int i = 0; i < WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH; i++) {
-            assertTrue(queue.offer(req("g:username:u" + i), 1));
-        }
-        assertEquals(WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH, queue.retainedDepth());
-        // A brand-new bucket is under its own cap but the group total is at the ceiling -> rejected.
-        assertFalse(queue.offer(req("g:username:overflow"), 1));
-        assertEquals(WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH, queue.retainedDepth());
-    }
-
-    public void testGroupCeilingRejectionLeavesNoEmptyBucket() {
-        // offer() reads the per-bucket depth before reserving the group counter, so a group-ceiling rejection must not
-        // leave an empty bucket set behind: a present bucket key means "has a retained request", which the drain paths rely
-        // on (WorkloadGroupQueueService#hasRetainedRequest is a bucketKeys() membership check).
-        WorkloadGroupQueue queue = new WorkloadGroupQueue();
-        for (int i = 0; i < WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH; i++) {
-            assertTrue(queue.offer(req("g:username:u" + i), 1));
-        }
-        assertFalse(queue.offer(req("g:username:overflow"), 1));
-        assertFalse(queue.bucketKeys().contains("g:username:overflow"));
-    }
-
-    public void testBucketRejectionLeavesNoEmptyBucketAndDoesNotConsumeGroupBudget() {
-        // A per-bucket rejection happens before the group counter is touched, so it neither inflates the depth nor
-        // creates a bucket entry for a request that was never parked.
-        WorkloadGroupQueue queue = new WorkloadGroupQueue();
-        assertTrue(queue.offer(req("g:username:alice"), 1));
-        assertFalse(queue.offer(req("g:username:alice"), 1)); // alice's bucket full
-        assertEquals(1, queue.retainedDepth());
-        assertEquals(1, queue.waitingDepth()); // the rejected offer never reserved a slot
-        // A disabled queue (size_per_bucket == 0) likewise creates nothing.
-        assertFalse(queue.offer(req("g:username:bob"), 0));
-        assertFalse(queue.bucketKeys().contains("g:username:bob"));
-        assertEquals(1, queue.retainedDepth());
-    }
-
     public void testPollOldestIsPerBucketFifo() {
         WorkloadGroupQueue queue = new WorkloadGroupQueue();
         WorkloadGroupQueue.QueuedRequest a1 = req("g:username:alice");
@@ -232,16 +194,6 @@ public class WorkloadGroupQueueTests extends OpenSearchTestCase {
         assertFalse(queue.remove(r)); // idempotent: already gone
     }
 
-    public void testWaitingDepthTracksCurrentWaiters() {
-        WorkloadGroupQueue queue = new WorkloadGroupQueue();
-        assertTrue(queue.offer(req("g:group"), 10));
-        assertTrue(queue.offer(req("g:group"), 10));
-        assertEquals(2, queue.waitingDepth());
-        queue.pollOldest("g:group");
-        assertEquals(1, queue.retainedDepth());
-        assertEquals(1, queue.waitingDepth()); // a request that left the queue no longer counts
-    }
-
     public void testWaitNanos() {
         long enqueue = 5_000_000L;
         WorkloadGroupQueue.QueuedRequest r = new WorkloadGroupQueue.QueuedRequest(
@@ -265,13 +217,5 @@ public class WorkloadGroupQueueTests extends OpenSearchTestCase {
         assertEquals(WorkloadGroupQueue.WaitingTransition.WAITING, queue.transitionToWaiting(pending, 1, 5_000L));
         assertEquals(2_000L, pending.waitNanos(7_000L));
         assertEquals(1, queue.waitingDepth());
-    }
-
-    public void testCapturesListenerAndBucket() {
-        AtomicReference<Releasable> got = new AtomicReference<>();
-        ActionListener<Releasable> listener = ActionListener.wrap(got::set, e -> {});
-        WorkloadGroupQueue.QueuedRequest r = new WorkloadGroupQueue.QueuedRequest(listener, "g:username:alice", task(), 0L);
-        assertEquals("g:username:alice", r.bucketKey());
-        assertSame(listener, r.listener());
     }
 }

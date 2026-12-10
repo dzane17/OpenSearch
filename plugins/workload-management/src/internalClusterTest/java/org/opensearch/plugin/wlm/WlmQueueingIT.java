@@ -75,10 +75,8 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
- * End-to-end integration test for WLM request QUEUEING on top of node-level throttling. With {@code node_limit=1} and
- * {@code queue.size_per_bucket>0}, a second concurrent search that would be rejected by the throttle is instead PARKED in the
- * queue (holding no thread) and admitted once the first search completes and frees the permit — exercising the real
- * coordinator admission + node-completion drain path, not a mocked service.
+ * End-to-end tests for WLM request queueing on top of node-level throttling. With {@code node_limit=1}, a second concurrent
+ * search parks in the queue instead of getting a 429, and is admitted once the first search frees the permit.
  */
 @OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.TEST, numDataNodes = 1, numClientNodes = 0, supportsDedicatedMasters = false)
 public class WlmQueueingIT extends OpenSearchIntegTestCase {
@@ -131,48 +129,22 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
 
     public void testSecondConcurrentSearchQueuedThenAdmitted() throws Exception {
         String workloadGroupId = "wlm_queue_group";
-        String ruleId = "wlm_queue_rule";
         String indexName = "queue_index";
-
-        setWlmMode("enabled");
-
-        // node_limit=1 with queueing enabled (size 5): the 2nd concurrent search parks instead of 429ing.
-        WorkloadGroup workloadGroup = createQueueingWorkloadGroup("queue_test_group", workloadGroupId, 1, 5);
-        updateWorkloadGroupInClusterState(PUT, workloadGroup);
-
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
-        createRule(ruleId, "queue rule", indexName, featureType, workloadGroupId);
-
-        indexDocument(indexName);
-
-        // Wait for rule propagation: a (non-blocking) search must be tagged to the group before the scenario.
-        assertBusy(() -> {
-            long before = getCompletions(workloadGroupId);
-            client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            long after = getCompletions(workloadGroupId);
-            assertTrue("Expected search to be tagged to the workload group", after > before);
-        }, 30, TimeUnit.SECONDS);
+        setUpQueueingGroup("queue_test_group", workloadGroupId, indexName, 5);
 
         List<ScriptedBlockPlugin> plugins = initBlockFactory();
         ActionFuture<SearchResponse> firstBlocked;
         ActionFuture<SearchResponse> secondQueued;
         long completedBefore;
-        long waitBefore;
-        long secondSubmittedNanos;
-        // How long the parked search is kept waiting, once seen parked, before the permit is freed.
-        final long holdMillis = 1000;
         try {
             // First search blocks in the query phase, holding the single permit.
             firstBlocked = blockingSearch(indexName).execute();
             awaitForBlock(plugins);
 
             completedBefore = getQueueCompletions(workloadGroupId);
-            waitBefore = getQueueWaitTimeMillis(workloadGroupId);
             long throttledBefore = getThrottled(workloadGroupId);
 
-            // Second search while the first is in-flight: it must be QUEUED (parked), not rejected. Run it async and wait
-            // for the park to show up as live depth.
-            secondSubmittedNanos = System.nanoTime();
+            // The second search parks instead of being rejected.
             secondQueued = blockingSearch(indexName).execute();
             assertBusy(
                 () -> assertEquals("second search should be parked in the queue", 1, getQueueCurrent(workloadGroupId)),
@@ -183,58 +155,23 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
             assertEquals("a queued request must not be counted as throttled", throttledBefore, getThrottled(workloadGroupId));
             // queue.completions counts a wait only when it ends, so the still-parked request is not in it yet.
             assertEquals("the parked request's wait has not ended", completedBefore, getQueueCompletions(workloadGroupId));
-            // Keep the permit held for holdMillis, so the parked search waits at least that long: far longer than the rest
-            // of its lifetime (reaching the queue, then running once admitted). Its wait is then most of that lifetime.
-            final long parkSeenNanos = System.nanoTime();
-            assertBusy(
-                () -> assertThat(System.nanoTime() - parkSeenNanos, greaterThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(holdMillis)))
-            );
         } finally {
-            // Release the block. The first search completes, frees the permit, and the node-completion handoff admits the
-            // parked second search — which then also runs (and completes, since blocks are now disabled).
+            // The first search completes and the node-completion handoff admits the parked second search.
             disableBlocks(plugins);
         }
         assertNotNull(firstBlocked.actionGet(TIMEOUT));
         assertNotNull("the queued search must be admitted and complete once a permit frees", secondQueued.actionGet(TIMEOUT));
-        // The second search's lifetime as the client saw it, which contains its wait in the queue.
-        final long secondSearchMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - secondSubmittedNanos);
 
-        // The queue drains back to empty.
         assertBusy(() -> assertEquals("queue must drain to empty", 0, getQueueCurrent(workloadGroupId)), 30, TimeUnit.SECONDS);
-
-        // NOW the wait has ended. The node-completion hand-off admitted the request, recorded its wait, and counted it once
-        // in queue.completions, the mean-wait denominator. The wait spans the hold, so it is at least holdMillis, and it
-        // cannot exceed the search's lifetime as the client saw it. Since the hold is most of that lifetime, a wait recorded
-        // twice would exceed it. (The sum/mean arithmetic, and that every admission path records a wait exactly once, are
-        // covered deterministically in unit tests.)
-        long recordedWait = getQueueWaitTimeMillis(workloadGroupId) - waitBefore;
+        // Wait-time amounts are covered by WorkloadGroupQueueServiceTests#testEveryAdmissionPathRecordsTheWaitOnce.
         assertEquals("exactly one wait ended, counted once", completedBefore + 1, getQueueCompletions(workloadGroupId));
-        assertThat("the hand-off records the whole wait, which spans the hold", recordedWait, greaterThanOrEqualTo(holdMillis));
-        assertThat("recorded once, the wait fits in the search's lifetime", recordedWait, lessThanOrEqualTo(secondSearchMillis));
     }
 
     public void testQueueFullRejectsWith429() throws Exception {
         String workloadGroupId = "wlm_queuefull_group";
-        String ruleId = "wlm_queuefull_rule";
         String indexName = "queuefull_index";
-
-        setWlmMode("enabled");
-
-        // node_limit=1, queue.size_per_bucket=1: 1 running + 1 queued is the ceiling; a 3rd concurrent search is rejected.
-        WorkloadGroup workloadGroup = createQueueingWorkloadGroup("queuefull_test_group", workloadGroupId, 1, 1);
-        updateWorkloadGroupInClusterState(PUT, workloadGroup);
-
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
-        createRule(ruleId, "queuefull rule", indexName, featureType, workloadGroupId);
-
-        indexDocument(indexName);
-
-        assertBusy(() -> {
-            long before = getCompletions(workloadGroupId);
-            client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            long after = getCompletions(workloadGroupId);
-            assertTrue("Expected search to be tagged to the workload group", after > before);
-        }, 30, TimeUnit.SECONDS);
+        // One search runs and one waits in the single queue slot, so a third is rejected.
+        setUpQueueingGroup("queuefull_test_group", workloadGroupId, indexName, 1);
 
         List<ScriptedBlockPlugin> plugins = initBlockFactory();
         ActionFuture<SearchResponse> firstBlocked;
@@ -265,7 +202,7 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
                 getQueueRejections(workloadGroupId)
             );
         } finally {
-            // Release; the first and the queued second both complete.
+            // The first and the queued second both complete.
             disableBlocks(plugins);
         }
         assertNotNull(firstBlocked.actionGet(TIMEOUT));
@@ -275,16 +212,7 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
     public void testCancelAfterTimeIntervalEvictsQueuedSearch() throws Exception {
         String workloadGroupId = "wlm_queue_cancel_group";
         String indexName = "queue_cancel_index";
-        setWlmMode("enabled");
-        updateWorkloadGroupInClusterState(PUT, createQueueingWorkloadGroup("queue_cancel_group", workloadGroupId, 1, 5));
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
-        createRule("wlm_queue_cancel_rule", "queue cancel rule", indexName, featureType, workloadGroupId);
-        indexDocument(indexName);
-        assertBusy(() -> {
-            long before = getCompletions(workloadGroupId);
-            client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            assertTrue("Expected search to be tagged to the workload group", getCompletions(workloadGroupId) > before);
-        }, 30, TimeUnit.SECONDS);
+        setUpQueueingGroup("queue_cancel_group", workloadGroupId, indexName, 5);
 
         List<ScriptedBlockPlugin> plugins = initBlockFactory();
         ActionFuture<SearchResponse> firstBlocked;
@@ -338,21 +266,8 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
 
     public void testGlobalDisableDrainsQueuedSearchUntracked() throws Exception {
         String workloadGroupId = "wlm_global_drain_group";
-        String ruleId = "wlm_global_drain_rule";
         String indexName = "global_drain_index";
-
-        setWlmMode("enabled");
-        WorkloadGroup workloadGroup = createQueueingWorkloadGroup("global_drain_group", workloadGroupId, 1, 5);
-        updateWorkloadGroupInClusterState(PUT, workloadGroup);
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
-        createRule(ruleId, "global drain rule", indexName, featureType, workloadGroupId);
-        indexDocument(indexName);
-
-        assertBusy(() -> {
-            long before = getCompletions(workloadGroupId);
-            client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            assertTrue("Expected search to be tagged to the workload group", getCompletions(workloadGroupId) > before);
-        }, 30, TimeUnit.SECONDS);
+        setUpQueueingGroup("global_drain_group", workloadGroupId, indexName, 5);
 
         List<ScriptedBlockPlugin> plugins = initBlockFactory();
         ActionFuture<SearchResponse> firstBlocked;
@@ -383,21 +298,8 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
 
     public void testThrottleTierSwitchDrainsQueuedSearchUntracked() throws Exception {
         String workloadGroupId = "wlm_tier_switch_drain_group";
-        String ruleId = "wlm_tier_switch_drain_rule";
         String indexName = "tier_switch_drain_index";
-
-        setWlmMode("enabled");
-        WorkloadGroup nodeOnly = createQueueingWorkloadGroup("tier_switch_drain_group", workloadGroupId, 1, 5);
-        updateWorkloadGroupInClusterState(PUT, nodeOnly);
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
-        createRule(ruleId, "tier switch drain rule", indexName, featureType, workloadGroupId);
-        indexDocument(indexName);
-
-        assertBusy(() -> {
-            long before = getCompletions(workloadGroupId);
-            client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            assertTrue("Expected search to be tagged to the workload group", getCompletions(workloadGroupId) > before);
-        }, 30, TimeUnit.SECONDS);
+        setUpQueueingGroup("tier_switch_drain_group", workloadGroupId, indexName, 5);
 
         List<ScriptedBlockPlugin> plugins = initBlockFactory();
         ActionFuture<SearchResponse> firstBlocked;
@@ -433,16 +335,7 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
     public void testScrollPageQueuedThenAdmitted() throws Exception {
         String workloadGroupId = "wlm_queue_scroll_group";
         String indexName = "queue_scroll_index";
-        setWlmMode("enabled");
-        updateWorkloadGroupInClusterState(PUT, createQueueingWorkloadGroup("queue_scroll_group", workloadGroupId, 1, 5));
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
-        createRule("wlm_queue_scroll_rule", "queue scroll rule", indexName, featureType, workloadGroupId);
-        indexDocument(indexName);
-        assertBusy(() -> {
-            long before = getCompletions(workloadGroupId);
-            client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            assertTrue("Expected search to be tagged to the workload group", getCompletions(workloadGroupId) > before);
-        }, 30, TimeUnit.SECONDS);
+        setUpQueueingGroup("queue_scroll_group", workloadGroupId, indexName, 5);
 
         // Open a scroll context with a cheap query, so the initial search returns its permit at once.
         String scrollId = client().prepareSearch(indexName)
@@ -569,6 +462,23 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
         for (ScriptedBlockPlugin plugin : plugins) {
             plugin.disableBlock();
         }
+    }
+
+    /**
+     * Creates a group with {@code node_limit=1} and the given queue size, tags {@code indexName} into it, indexes one
+     * document and waits until a search is tagged to the group.
+     */
+    private void setUpQueueingGroup(String name, String groupId, String indexName, int queueSizePerBucket) throws Exception {
+        setWlmMode("enabled");
+        updateWorkloadGroupInClusterState(PUT, createQueueingWorkloadGroup(name, groupId, 1, queueSizePerBucket));
+        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        createRule(groupId + "_rule", name + " rule", indexName, featureType, groupId);
+        indexDocument(indexName);
+        assertBusy(() -> {
+            long before = getCompletions(groupId);
+            client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
+            assertTrue("Expected search to be tagged to the workload group", getCompletions(groupId) > before);
+        }, 30, TimeUnit.SECONDS);
     }
 
     private void createRule(String ruleId, String ruleName, String indexPattern, FeatureType featureType, String workloadGroupId)

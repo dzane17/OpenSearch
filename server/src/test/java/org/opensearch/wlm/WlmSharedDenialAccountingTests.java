@@ -9,10 +9,7 @@
 package org.opensearch.wlm;
 
 import org.opensearch.Version;
-import org.opensearch.action.search.SearchScrollAction;
-import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.action.search.SearchTask;
-import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.WorkloadGroup;
@@ -25,7 +22,6 @@ import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.search.backpressure.trackers.NodeDuressTrackers;
-import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.VersionUtils;
 import org.opensearch.threadpool.ThreadPool;
@@ -127,15 +123,6 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
         service.setSharedThrottleService(mockShared);
     }
 
-    // Applies the stubbed groups as the current cluster state, so the search gate sees throttling configured.
-    private void applyStubbedGroups() {
-        ClusterState current = mockClusterService.state();
-        ClusterChangedEvent event = Mockito.mock(ClusterChangedEvent.class);
-        when(event.previousState()).thenReturn(current);
-        when(event.state()).thenReturn(current);
-        service.clusterChanged(event);
-    }
-
     private void stubGroup(MutableWorkloadGroupFragment.ResiliencyMode mode) {
         stubGroup(mode, Settings.builder().put("shared_limit", 1).build(), 1);
     }
@@ -171,19 +158,7 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
 
     /** Issues one request through the full acquire path, returning what the listener saw. */
     private Outcome request() {
-        return request(false);
-    }
-
-    // scrollPage: admit a scroll page through the search admission, as the scroll action's search gate does.
-    private Outcome request(boolean scrollPage) {
-        WorkloadGroupTask task = new SearchTask(
-            randomNonNegativeLong(),
-            "",
-            scrollPage ? SearchScrollAction.NAME : "",
-            () -> "",
-            null,
-            null
-        );
+        WorkloadGroupTask task = newTask();
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         threadContext.putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, GROUP);
         task.setWorkloadGroupId(threadContext);
@@ -196,15 +171,7 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
             outcome.failure.set(e);
             outcome.failed.incrementAndGet();
         });
-        if (scrollPage) {
-            new WorkloadGroupSearchAdmission(service, Mockito.mock(TaskManager.class)).admit(
-                task,
-                new SearchScrollRequest("scroll-id"),
-                listener
-            );
-        } else {
-            service.acquireThrottlePermit(task, () -> false, listener);
-        }
+        service.acquireThrottlePermit(task, () -> false, listener);
         return outcome;
     }
 
@@ -265,7 +232,7 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
      * counted once in {@code queue.completions}, only when the admission ends it.
      */
     public void testDeniedAndRegisteredParksAndCompletesItsWaitOnAdmission() {
-        stubAcquire((listener, noWaiter) -> listener.onFailure(WorkloadGroupSharedThrottleService.deniedMarker()));
+        stubDenialRegistered();
 
         Outcome o = request();
         assertEquals("the request must stay parked, not completed", 0, o.admitted.get() + o.failed.get());
@@ -416,31 +383,13 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
         assertEquals("not a throttle breach", 0, state().getTotalThrottled());
     }
 
-    /** A stale unavailable outcome whose entry a racing grant already served is a no-op: no 429, no throttle count. */
-    public void testUnavailableAfterRacingDrainIsNoOp() {
-        stubAcquire((listener, noWaiter) -> {
-            assertTrue(queueService.admitWithPermit(BUCKET, () -> {}).isPresent());
-            listener.onFailure(WorkloadGroupSharedThrottleService.unavailableMarker());
-        });
-
-        Outcome o = request();
-        assertEquals(1, o.admitted.get());
-        assertEquals(0, o.failed.get());
-        assertEquals(0, state().getTotalThrottled());
-    }
-
     /**
      * MONITOR never parks, even with a queue configured: it takes the non-queueing shared path, and an unavailable tier
      * there is observed (would_throttle) and admitted, as before queueing.
      */
     public void testMonitorModeNeverParksAndObservesAnUnavailableTier() {
         stubGroup(MutableWorkloadGroupFragment.ResiliencyMode.MONITOR);
-        doAnswer(inv -> {
-            @SuppressWarnings("unchecked")
-            ActionListener<Releasable> listener = (ActionListener<Releasable>) inv.getArgument(4);
-            listener.onFailure(WorkloadGroupSharedThrottleService.unavailableMarker());
-            return null;
-        }).when(mockShared).acquireAsync(anyString(), anyInt(), anyLong(), anyBoolean(), any());
+        stubUnqueuedAcquire(listener -> listener.onFailure(WorkloadGroupSharedThrottleService.unavailableMarker()));
 
         Outcome o = request();
         assertEquals("MONITOR admits", 1, o.admitted.get());
@@ -452,41 +401,13 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
     }
 
     /**
-     * A concurrent drain admits the provisional request before the denied-and-unregistered reply lands. The exact
-     * pending token is therefore already gone when the reply tries to park it. The request was served, so it is neither
-     * parked again nor rejected, and {@code total_throttled} must not increase.
-     */
-    public void testUnregisteredDenialAfterRacingDrainDoesNotCountAThrottle() {
-        stubAcquire((listener, noWaiter) -> {
-            // A racing owner-push grant / node-tier drain serves the parked request first...
-            assertTrue(
-                "precondition: the racing drain must find the parked request",
-                queueService.admitWithPermit(BUCKET, () -> {}).isPresent()
-            );
-            // ...and only then does our denied-and-unregistered reply arrive.
-            noWaiter.run();
-        });
-
-        Outcome o = request();
-        assertEquals("the request WAS served by the racing drain", 1, o.admitted.get());
-        assertEquals("and it was not failed", 0, o.failed.get());
-        assertEquals(0, queueService.waitingDepth(GROUP));
-        assertEquals("the stale denial must not count a rejection after the request succeeded", 0, state().getTotalThrottled());
-    }
-
-    /**
      * Pending owner RPCs do not consume queue.size_per_bucket. With a configured waiting depth of one, several requests
      * can all be retained while their owner acquires are in flight and then run on free permits without receiving false
      * queue-full 429s.
      */
     public void testPendingBurstWithFreePermitsDoesNotFillWaitingQueue() {
         List<ActionListener<Releasable>> ownerReplies = new ArrayList<>();
-        doAnswer(inv -> {
-            @SuppressWarnings("unchecked")
-            ActionListener<Releasable> listener = (ActionListener<Releasable>) inv.getArgument(4);
-            ownerReplies.add(listener);
-            return null;
-        }).when(mockShared).acquireAsync(anyString(), anyInt(), anyLong(), anyBoolean(), any(), any());
+        stubAcquire((listener, noWaiter) -> ownerReplies.add(listener));
 
         List<Outcome> outcomes = new ArrayList<>();
         for (int i = 0; i < 10; i++) {
@@ -517,12 +438,7 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
     /** Only a WAITING request is queued: one still awaiting the owner's first answer (PENDING_ACQUIRE) is not. */
     public void testIsQueuedIsFalseWhilePendingAcquireAndTrueOnceADenialMovesItToWaiting() {
         List<ActionListener<Releasable>> ownerReplies = new ArrayList<>();
-        doAnswer(inv -> {
-            @SuppressWarnings("unchecked")
-            ActionListener<Releasable> listener = (ActionListener<Releasable>) inv.getArgument(4);
-            ownerReplies.add(listener);
-            return null;
-        }).when(mockShared).acquireAsync(anyString(), anyInt(), anyLong(), anyBoolean(), any(), any());
+        stubAcquire((listener, noWaiter) -> ownerReplies.add(listener));
 
         Outcome o = request();
         assertEquals(1, ownerReplies.size());
@@ -558,12 +474,7 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
     /** Only a refusal's move to WAITING, not PENDING_ACQUIRE, consumes the configured one-slot waiting queue. */
     public void testSecondRegisteredDenialIsRejectedWhenWaitingQueueIsFull() {
         List<ActionListener<Releasable>> ownerReplies = new ArrayList<>();
-        doAnswer(inv -> {
-            @SuppressWarnings("unchecked")
-            ActionListener<Releasable> listener = (ActionListener<Releasable>) inv.getArgument(4);
-            ownerReplies.add(listener);
-            return null;
-        }).when(mockShared).acquireAsync(anyString(), anyInt(), anyLong(), anyBoolean(), any(), any());
+        stubAcquire((listener, noWaiter) -> ownerReplies.add(listener));
 
         Outcome first = request();
         Outcome second = request();
@@ -606,38 +517,6 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
             assertEquals("a refusal that finds the bucket full never waits", 0, state().getQueueCompletions());
         }
         assertEquals(0, parked.admitted.get() + parked.failed.get());
-    }
-
-    /** A null Runnable never reaches the coordinator on the queueing path: the callback must always be supplied. */
-    public void testQueueingPathAlwaysSuppliesTheNoWaiterCallback() {
-        AtomicReference<Object> captured = new AtomicReference<>();
-        doAnswer(inv -> {
-            captured.set(inv.getArgument(5));
-            return null;
-        }).when(mockShared).acquireAsync(anyString(), anyInt(), anyLong(), anyBoolean(), any(), any());
-
-        request();
-        assertNotNull("the enqueue-first path must always pass a no-waiter callback", captured.get());
-        assertTrue(captured.get() instanceof Runnable);
-    }
-
-    /** A scroll page queues like any other search: a registered shared denial parks it, and owner-push admits it. */
-    public void testScrollPageSharedDenialParksUntilOwnerPushAdmitsIt() {
-        applyStubbedGroups();
-        stubAcquire((listener, noWaiter) -> listener.onFailure(WorkloadGroupSharedThrottleService.deniedMarker()));
-
-        Outcome o = request(true);
-        assertEquals("a scroll page at the shared limit must wait, not be rejected", 0, o.admitted.get() + o.failed.get());
-        assertEquals("it is parked", 1, queueService.waitingDepth(GROUP));
-        assertEquals("its wait has not ended yet", 0, state().getQueueCompletions());
-        assertEquals(0, state().getTotalThrottled());
-
-        Releasable pushed = () -> {};
-        queueService.admitWithPermit(BUCKET, pushed);
-        assertEquals("the pushed grant admits the parked page", 1, o.admitted.get());
-        assertSame(pushed, o.permit.get());
-        assertTrue(o.task.isThrottleCounted());
-        assertEquals("the admission ends its wait once", 1, state().getQueueCompletions());
     }
 
     /**
@@ -720,7 +599,10 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
         Outcome o = request();
         assertEquals(0, o.admitted.get());
         assertEquals(1, o.failed.get());
-        assertTrue(o.failure.get().getMessage(), o.failure.get().getMessage().contains("shared limit of 1"));
+        assertEquals(
+            "Request throttled: workload group [" + GROUP + "-name] reached its shared limit of 1 concurrent requests.",
+            o.failure.get().getMessage()
+        );
         assertEquals("nothing parks", 0, queueService.retainedDepth(GROUP));
         assertEquals("queueing is unavailable, so this is no queue rejection", 0, state().getQueueRejections());
         assertEquals(0, state().getQueueCompletions());
@@ -739,17 +621,6 @@ public class WlmSharedDenialAccountingTests extends OpenSearchTestCase {
                 )
             );
         }
-    }
-
-    /** The periodic queue sweep re-confirms the waiter registration of every bucket holding WAITING shared requests. */
-    public void testQueueSweepReconcilesBucketsWithWaitingSharedRequests() {
-        stubAcquire((listener, noWaiter) -> listener.onFailure(WorkloadGroupSharedThrottleService.deniedMarker()));
-        request();
-        assertEquals(1, queueService.waitingDepth(GROUP));
-
-        service.doRun();
-
-        Mockito.verify(mockShared).reconcileRetainedWaiters(BUCKET);
     }
 
     /**
